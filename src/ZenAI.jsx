@@ -30,6 +30,9 @@ export default function ZenAI({uid,money,credits,onSignUp,onWallet}){
     const first=setTimeout(show,6000),again=setInterval(show,180000);
     return ()=>{clearTimeout(first);clearTimeout(hide);clearInterval(again)}},[open]);
   useEffect(()=>{const esc=e=>{if(e.key==='Escape')setOpen(false)};addEventListener('keydown',esc);return ()=>removeEventListener('keydown',esc)},[]);
+  // A tap anywhere outside the chat closes it.
+  useEffect(()=>{if(!open)return;const away=e=>{if(!e.target.closest('.zsheet,.zfab'))setOpen(false)};
+    document.addEventListener('pointerdown',away);return ()=>document.removeEventListener('pointerdown',away)},[open]);
   useEffect(()=>{end.current?.scrollIntoView({block:'nearest',behavior:'smooth'})},[busy,error,out]);
   // Never show one account's results to the next.
   useEffect(()=>{setOut(null);setError('');setCode('')},[uid]);
