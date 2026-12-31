@@ -1,4 +1,18 @@
 // api/analyze.js
+function errText(val, fallback = 'Unknown error') {
+  if (!val) return fallback;
+  if (typeof val === 'string') return val;
+  if (typeof val === 'object') {
+    return (
+      errText(val.message, '') ||
+      errText(val.error, '') ||
+      errText(val.code, '') ||
+      JSON.stringify(val)
+    );
+  }
+  return String(val);
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -46,10 +60,11 @@ export default async function handler(req, res) {
         }),
       });
     } catch (e) {
+      const detail = errText(e?.cause?.code || e?.cause?.message || e?.message, 'network error');
       return {
         ok: false,
         status: 502,
-        error: `Betloy request failed (${e.cause?.code || e.message}).`,
+        error: `Betloy request failed (${detail}).`,
       };
     }
 
@@ -58,10 +73,10 @@ export default async function handler(req, res) {
       return {
         ok: false,
         status: betloyRes.status,
-        error:
-          betloyData.error ||
-          betloyData.message ||
-          `Betloy decode failed (HTTP ${betloyRes.status}).`,
+        error: errText(
+          betloyData?.error || betloyData?.message,
+          `Betloy decode failed (HTTP ${betloyRes.status}).`
+        ),
       };
     }
 
@@ -105,6 +120,12 @@ export default async function handler(req, res) {
       );
 
       const ocrJson = await ocrRes.json().catch(() => ({}));
+      if (!ocrRes.ok) {
+        return res.status(502).json({
+          error: errText(ocrJson?.error?.message || ocrJson?.error, 'Gemini OCR failed.'),
+        });
+      }
+
       const ocrText = (ocrJson.candidates?.[0]?.content?.parts?.[0]?.text || '')
         .replace(/^```json\s*/i, '')
         .replace(/```$/i, '')
@@ -176,7 +197,10 @@ Analyze the provided betting slip or screenshot and return ONLY valid JSON match
     const geminiJson = await geminiRes.json().catch(() => ({}));
     if (!geminiRes.ok) {
       return res.status(502).json({
-        error: geminiJson.error?.message || 'Gemini failed to analyse the slip.',
+        error: errText(
+          geminiJson?.error?.message || geminiJson?.error,
+          'Gemini failed to analyse the slip.'
+        ),
       });
     }
 
@@ -194,6 +218,8 @@ Analyze the provided betting slip or screenshot and return ONLY valid JSON match
       searchHtml: parsed.searchHtml || '',
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message || 'Server error while analysing slip.' });
+    return res.status(500).json({
+      error: errText(err?.message || err, 'Server error while analysing slip.'),
+    });
   }
 }
