@@ -13,6 +13,25 @@ function errText(val, fallback = 'Unknown error') {
   return String(val);
 }
 
+function extractJsonObject(raw) {
+  const cleaned = String(raw || '')
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end !== -1 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    }
+    throw new Error(`Invalid JSON from model: ${cleaned.slice(0, 180)}`);
+  }
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -33,7 +52,8 @@ export default async function handler(req, res) {
   }
 
   const { code, book, image } = req.body || {};
-  if (!code && !image) {
+  const manualCode = code ? String(code).trim().toUpperCase() : '';
+  if (!manualCode && !image) {
     return res.status(400).json({ error: 'Provide a booking code or a screenshot.' });
   }
 
@@ -45,11 +65,7 @@ export default async function handler(req, res) {
   async function decodeBetloy(bookingCode, bookmakerLabel) {
     const cleanCode = String(bookingCode || '').trim().toUpperCase();
     if (!cleanCode) {
-      return {
-        ok: false,
-        status: 400,
-        error: 'Booking code is empty.',
-      };
+      return { ok: false, status: 400, error: 'Booking code is empty.' };
     }
 
     const key = String(bookmakerLabel || 'SportyBet')
@@ -71,7 +87,7 @@ export default async function handler(req, res) {
 
     let betloyRes;
     try {
-      betloyRes = await fetch('https://betloy.com/api/v1/tools/decode', {
+      betloyRes = await fetch('[https://betloy.com/api/v1/tools/decode](https://betloy.com/api/v1/tools/decode)', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -116,10 +132,11 @@ export default async function handler(req, res) {
   }
 
   try {
-    let resolvedCode = code ? String(code).trim().toUpperCase() : '';
+    let resolvedCode = manualCode;
     let resolvedBook = book || 'SportyBet';
     let slipText = '';
     let imagePart = null;
+    let usedOcrCode = false;
 
     if (image) {
       const match = String(image).match(/^data:(image\/\w+);base64,(.+)$/);
@@ -128,10 +145,10 @@ export default async function handler(req, res) {
       imagePart = { inlineData: { mimeType, data } };
     }
 
-    // If only an image was sent, check whether it is a share card with a booking code and no legs.
+    // Screenshot flow: only decode via Betloy if it's a share card with a code and no visible legs.
     if (!resolvedCode && imagePart) {
       const ocrRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`,
+        `[https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$](https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$){geminiKey}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -140,13 +157,16 @@ export default async function handler(req, res) {
               {
                 parts: [
                   {
-                    text: 'Extract JSON only: {"bookingCode":"","bookmaker":"","hasLegs":false}. If the image is a share card with a booking code and no match list, set hasLegs to false.',
+                    text: 'Extract JSON only: {"bookingCode":"","bookmaker":"","hasLegs":false}. Set hasLegs to true if match fixtures/markets are visible; set hasLegs to false if it is a booking-code share card.',
                   },
                   imagePart,
                 ],
               },
             ],
-            generationConfig: { responseMimeType: 'application/json' },
+            generationConfig: {
+              responseMimeType: 'application/json',
+              maxOutputTokens: 512,
+            },
           }),
         }
       );
@@ -158,24 +178,23 @@ export default async function handler(req, res) {
         });
       }
 
-      const ocrText = (ocrJson.candidates?.[0]?.content?.parts?.[0]?.text || '')
-        .replace(/^```json\s*/i, '')
-        .replace(/```$/i, '')
-        .trim();
-      const ocr = JSON.parse(ocrText || '{}');
+      const ocrRaw = ocrJson.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+      const ocr = extractJsonObject(ocrRaw);
 
-      if (!ocr.hasLegs && ocr.bookingCode) {
-        resolvedCode = String(ocr.bookingCode).trim().toUpperCase();
-        if (ocr.bookmaker) resolvedBook = ocr.bookmaker;
+      const extractedCode = String(ocr?.bookingCode || '').trim().toUpperCase();
+      if (!ocr?.hasLegs && extractedCode) {
+        resolvedCode = extractedCode;
+        usedOcrCode = true;
+        if (ocr.bookmaker) resolvedBook = String(ocr.bookmaker).trim();
       }
     }
 
-    // Decode via Betloy whenever a booking code is available.
+    // Manual code always decodes; OCR code only decodes if one was actually found.
     if (resolvedCode) {
       const decoded = await decodeBetloy(resolvedCode, resolvedBook);
       if (!decoded.ok) {
         return res.status(decoded.status).json({
-          error: imagePart
+          error: usedOcrCode
             ? `Found booking code ${resolvedCode} in the screenshot, but ${decoded.error}`
             : decoded.error,
         });
@@ -184,20 +203,21 @@ export default async function handler(req, res) {
     }
 
     const systemPrompt = `You are Zen AI, a football betting slip analyst.
-Analyze the provided betting slip or screenshot and return ONLY valid JSON matching this exact structure (no markdown fences, no extra text):
+Keep every field concise so the response never truncates.
+Analyze the provided betting slip or screenshot and return ONLY valid JSON matching this structure:
 {
   "overallRisk": "low" | "medium" | "high",
-  "summary": "Brief 1-2 sentence overview of the slip risk.",
+  "summary": "1-2 sentence overview.",
   "legs": [
     {
       "match": "Team A vs Team B",
-      "market": "Market name",
+      "market": "Market",
       "selection": "Selection",
       "odds": "1.50",
       "risk": "low" | "medium" | "high",
-      "form": "Short recent form note",
-      "value": "Short value assessment",
-      "reason": "Why this pick is risky or solid"
+      "form": "Short form note",
+      "value": "Short value note",
+      "reason": "1 short sentence"
     }
   ],
   "sources": [],
@@ -207,21 +227,24 @@ Analyze the provided betting slip or screenshot and return ONLY valid JSON match
     const parts = [{ text: systemPrompt }];
     if (slipText) {
       parts.push({
-        text: `Booking code (${resolvedCode || 'manual'}, ${resolvedBook}) decoded data:\n${slipText}`,
+        text: `Booking code (${resolvedCode}, ${resolvedBook}) decoded data:\n${slipText}`,
       });
     }
-    if (imagePart && !resolvedCode) {
+    if (imagePart && !usedOcrCode) {
       parts.push(imagePart);
     }
 
     const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`,
+      `[https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$](https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$){geminiKey}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [{ parts }],
-          generationConfig: { responseMimeType: 'application/json' },
+          generationConfig: {
+            responseMimeType: 'application/json',
+            maxOutputTokens: 8192,
+          },
         }),
       }
     );
@@ -236,11 +259,8 @@ Analyze the provided betting slip or screenshot and return ONLY valid JSON match
       });
     }
 
-    const rawText = (geminiJson.candidates?.[0]?.content?.parts?.[0]?.text || '{}')
-      .replace(/^```json\s*/i, '')
-      .replace(/```$/i, '')
-      .trim();
-    const parsed = JSON.parse(rawText);
+    const rawText = geminiJson.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+    const parsed = extractJsonObject(rawText);
 
     return res.status(200).json({
       overallRisk: parsed.overallRisk || 'medium',
