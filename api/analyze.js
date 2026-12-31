@@ -1,4 +1,8 @@
 // api/analyze.js
+const GEMINI_URL =
+  'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+const BETLOY_DECODE_URL = 'https://betloy.com/api/v1/tools/decode';
+
 function errText(val, fallback = 'Unknown error') {
   if (!val) return fallback;
   if (typeof val === 'string') return val;
@@ -32,13 +36,27 @@ function extractJsonObject(raw) {
   }
 }
 
+async function callGemini(geminiKey, payload) {
+  const res = await fetch(GEMINI_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': geminiKey,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const json = await res.json().catch(() => ({}));
+  return { res, json };
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const geminiKey = process.env.GEMINI_API_KEY;
-  const betloyKey = process.env.BETLOY_API_KEY;
+  const geminiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  const betloyKey = String(process.env.BETLOY_API_KEY || '').trim();
 
   if (!geminiKey || !betloyKey) {
     return res.status(500).json({
@@ -87,7 +105,7 @@ export default async function handler(req, res) {
 
     let betloyRes;
     try {
-      betloyRes = await fetch('[https://betloy.com/api/v1/tools/decode](https://betloy.com/api/v1/tools/decode)', {
+      betloyRes = await fetch(BETLOY_DECODE_URL, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -147,31 +165,23 @@ export default async function handler(req, res) {
 
     // Screenshot flow: only decode via Betloy if it's a share card with a code and no visible legs.
     if (!resolvedCode && imagePart) {
-      const ocrRes = await fetch(
-        `[https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$](https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$){geminiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [
+      const { res: ocrRes, json: ocrJson } = await callGemini(geminiKey, {
+        contents: [
+          {
+            parts: [
               {
-                parts: [
-                  {
-                    text: 'Extract JSON only: {"bookingCode":"","bookmaker":"","hasLegs":false}. Set hasLegs to true if match fixtures/markets are visible; set hasLegs to false if it is a booking-code share card.',
-                  },
-                  imagePart,
-                ],
+                text: 'Extract JSON only: {"bookingCode":"","bookmaker":"","hasLegs":false}. Set hasLegs to true if match fixtures/markets are visible; set hasLegs to false if it is a booking-code share card.',
               },
+              imagePart,
             ],
-            generationConfig: {
-              responseMimeType: 'application/json',
-              maxOutputTokens: 512,
-            },
-          }),
-        }
-      );
+          },
+        ],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          maxOutputTokens: 512,
+        },
+      });
 
-      const ocrJson = await ocrRes.json().catch(() => ({}));
       if (!ocrRes.ok) {
         return res.status(502).json({
           error: errText(ocrJson?.error?.message || ocrJson?.error, 'Gemini OCR failed.'),
@@ -234,22 +244,14 @@ Analyze the provided betting slip or screenshot and return ONLY valid JSON match
       parts.push(imagePart);
     }
 
-    const geminiRes = await fetch(
-      `[https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$](https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$){geminiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            maxOutputTokens: 8192,
-          },
-        }),
-      }
-    );
+    const { res: geminiRes, json: geminiJson } = await callGemini(geminiKey, {
+      contents: [{ parts }],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        maxOutputTokens: 8192,
+      },
+    });
 
-    const geminiJson = await geminiRes.json().catch(() => ({}));
     if (!geminiRes.ok) {
       return res.status(502).json({
         error: errText(
