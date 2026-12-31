@@ -13,7 +13,6 @@ export default async function handler(req, res) {
     });
   }
 
-  // Ensure the request came from a signed-in Firebase user
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Please sign in to use Zen AI.' });
@@ -24,31 +23,113 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Provide a booking code or a screenshot.' });
   }
 
-  try {
-    let slipText = '';
+  const bookieMap = {
+    SportyBet: 'sportybet',
+    'Football.com': 'footballcom',
+  };
 
-    // 1. If a booking code was pasted, fetch the slip from Betloy
-    if (code) {
-      const betloyRes = await fetch('https://api.betloy.com/v1/convert', {
+  async function decodeBetloy(bookingCode, bookmakerLabel) {
+    const cleanCode = String(bookingCode || '').trim().toUpperCase();
+    const bookie = bookieMap[bookmakerLabel] || String(bookmakerLabel || 'sportybet').toLowerCase();
+
+    let betloyRes;
+    try {
+      betloyRes = await fetch('https://betloy.com/api/v1/tools/decode', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${betloyKey}`,
-          'x-api-key': betloyKey,
+          'X-API-Key': betloyKey,
         },
-        body: JSON.stringify({ code: code.trim().toUpperCase(), bookmaker: book || 'SportyBet' }),
+        body: JSON.stringify({
+          booking_code: cleanCode,
+          bookie,
+        }),
       });
-
-      const betloyData = await betloyRes.json().catch(() => ({}));
-      if (!betloyRes.ok) {
-        return res.status(400).json({
-          error: betloyData.error || betloyData.message || `Could not read booking code from ${book || 'bookmaker'}.`,
-        });
-      }
-      slipText = JSON.stringify(betloyData);
+    } catch (e) {
+      return {
+        ok: false,
+        status: 502,
+        error: `Betloy request failed (${e.cause?.code || e.message}).`,
+      };
     }
 
-    // 2. Build the Gemini prompt asking for the exact JSON shape ZenAI.jsx renders
+    const betloyData = await betloyRes.json().catch(() => ({}));
+    if (!betloyRes.ok) {
+      return {
+        ok: false,
+        status: betloyRes.status,
+        error:
+          betloyData.error ||
+          betloyData.message ||
+          `Betloy decode failed (HTTP ${betloyRes.status}).`,
+      };
+    }
+
+    return { ok: true, data: betloyData };
+  }
+
+  try {
+    let resolvedCode = code ? String(code).trim().toUpperCase() : '';
+    let resolvedBook = book || 'SportyBet';
+    let slipText = '';
+    let imagePart = null;
+
+    if (image) {
+      const match = String(image).match(/^data:(image\/\w+);base64,(.+)$/);
+      const mimeType = match ? match[1] : 'image/jpeg';
+      const data = match ? match[2] : image;
+      imagePart = { inlineData: { mimeType, data } };
+    }
+
+    // If only an image was sent, check whether it is a share card with a booking code and no legs.
+    if (!resolvedCode && imagePart) {
+      const ocrRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text: 'Extract JSON only: {"bookingCode":"","bookmaker":"","hasLegs":false}. If the image is a share card with a booking code and no match list, set hasLegs to false.',
+                  },
+                  imagePart,
+                ],
+              },
+            ],
+            generationConfig: { responseMimeType: 'application/json' },
+          }),
+        }
+      );
+
+      const ocrJson = await ocrRes.json().catch(() => ({}));
+      const ocrText = (ocrJson.candidates?.[0]?.content?.parts?.[0]?.text || '')
+        .replace(/^```json\s*/i, '')
+        .replace(/```$/i, '')
+        .trim();
+      const ocr = JSON.parse(ocrText || '{}');
+
+      if (!ocr.hasLegs && ocr.bookingCode) {
+        resolvedCode = String(ocr.bookingCode).trim().toUpperCase();
+        if (ocr.bookmaker) resolvedBook = ocr.bookmaker;
+      }
+    }
+
+    // Decode via Betloy whenever a booking code is available.
+    if (resolvedCode) {
+      const decoded = await decodeBetloy(resolvedCode, resolvedBook);
+      if (!decoded.ok) {
+        return res.status(decoded.status).json({
+          error: imagePart
+            ? `Found booking code ${resolvedCode} in the screenshot, but ${decoded.error}`
+            : decoded.error,
+        });
+      }
+      slipText = JSON.stringify(decoded.data);
+    }
+
     const systemPrompt = `You are Zen AI, a football betting slip analyst.
 Analyze the provided betting slip or screenshot and return ONLY valid JSON matching this exact structure (no markdown fences, no extra text):
 {
@@ -72,17 +153,14 @@ Analyze the provided betting slip or screenshot and return ONLY valid JSON match
 
     const parts = [{ text: systemPrompt }];
     if (slipText) {
-      parts.push({ text: `Booking code (${book || 'SportyBet'}) data:\n${slipText}` });
+      parts.push({
+        text: `Booking code (${resolvedCode || 'manual'}, ${resolvedBook}) decoded data:\n${slipText}`,
+      });
     }
-    if (image) {
-      // Supports data URLs (data:image/jpeg;base64,...) or raw base64
-      const match = String(image).match(/^data:(image\/\w+);base64,(.+)$/);
-      const mimeType = match ? match[1] : 'image/jpeg';
-      const data = match ? match[2] : image;
-      parts.push({ inlineData: { mimeType, data } });
+    if (imagePart && !resolvedCode) {
+      parts.push(imagePart);
     }
 
-    // 3. Call Gemini from the server using your hidden GEMINI_API_KEY
     const geminiRes = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`,
       {
@@ -95,14 +173,17 @@ Analyze the provided betting slip or screenshot and return ONLY valid JSON match
       }
     );
 
-    const geminiJson = await geminiRes.json();
+    const geminiJson = await geminiRes.json().catch(() => ({}));
     if (!geminiRes.ok) {
       return res.status(502).json({
         error: geminiJson.error?.message || 'Gemini failed to analyse the slip.',
       });
     }
 
-    const rawText = geminiJson.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+    const rawText = (geminiJson.candidates?.[0]?.content?.parts?.[0]?.text || '{}')
+      .replace(/^```json\s*/i, '')
+      .replace(/```$/i, '')
+      .trim();
     const parsed = JSON.parse(rawText);
 
     return res.status(200).json({
