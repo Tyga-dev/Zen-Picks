@@ -1,20 +1,11 @@
 import { useEffect, useState } from 'react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db } from './firebase';
-import { DAILY_FREE_LIMIT } from './limits';
+import { FREE_PER_DAY, PACK, today as lagosToday } from './limits';
 import './zenai.css';
 
-function getWatDayKey(date = new Date()) {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Africa/Lagos',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(date);
-}
-
 function normalizeQuota(raw = {}) {
-  const limit = Number(raw.dailyFreeLimit ?? DAILY_FREE_LIMIT ?? 5);
+  const limit = Number(raw.dailyFreeLimit ?? FREE_PER_DAY ?? 5);
   const remaining =
     raw.dailyFreeRemaining !== undefined
       ? Number(raw.dailyFreeRemaining)
@@ -55,21 +46,19 @@ export default function ZenAI({ user: propUser, onOpenPaywall }) {
       (snap) => {
         if (!snap.exists()) return;
         const data = snap.data() || {};
-        const todayKey = getWatDayKey();
+        const todayKey = lagosToday();
         const usedToday =
           data.dailyFreeDay === todayKey ? Number(data.dailyFreeUsed ?? 0) : 0;
 
         setQuota(
           normalizeQuota({
-            dailyFreeLimit: DAILY_FREE_LIMIT,
+            dailyFreeLimit: FREE_PER_DAY,
             dailyFreeUsed: usedToday,
             paidCredits: data.paidCredits ?? 0,
           })
         );
       },
-      () => {
-        // Keep last known server quota if client snapshot is restricted
-      }
+      () => {}
     );
 
     return () => unsub();
@@ -193,7 +182,7 @@ export default function ZenAI({ user: propUser, onOpenPaywall }) {
               className="zenai-btn-secondary"
               onClick={() => onOpenPaywall(quota)}
             >
-              Buy 10 Credits (₦1,000)
+              Buy {PACK.credits} Credits (₦{PACK.price.toLocaleString()})
             </button>
           )}
         </div>
