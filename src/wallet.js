@@ -22,7 +22,7 @@ export async function api(path,body){
     headers:{'Content-Type':'application/json',Authorization:'Bearer '+await auth.currentUser.getIdToken()},
     body:JSON.stringify(body)});
   const json=await r.json().catch(()=>({}));
-  if(!r.ok||!r.headers.get('content-type')?.includes('json'))throw new Error(json.error||'Payments are not available right now');
+  if(!r.ok||!r.headers.get('content-type')?.includes('json'))throw new Error(json.error||(r.status===404||r.ok?'The server is not running here. Use your Vercel link.':`The server had a problem (error ${r.status}).`));
   return json;
 }
 
