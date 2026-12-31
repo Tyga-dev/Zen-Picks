@@ -44,6 +44,14 @@ export default async function handler(req, res) {
 
   async function decodeBetloy(bookingCode, bookmakerLabel) {
     const cleanCode = String(bookingCode || '').trim().toUpperCase();
+    if (!cleanCode) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Booking code is empty.',
+      };
+    }
+
     const key = String(bookmakerLabel || 'SportyBet')
       .trim()
       .toLowerCase()
@@ -70,8 +78,10 @@ export default async function handler(req, res) {
           'X-API-Key': betloyKey,
         },
         body: JSON.stringify({
+          code: cleanCode,
           booking_code: cleanCode,
           bookie_id: bookieId,
+          bookmaker_id: bookieId,
         }),
       });
     } catch (e) {
