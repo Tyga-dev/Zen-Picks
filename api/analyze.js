@@ -37,14 +37,29 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Provide a booking code or a screenshot.' });
   }
 
-  const bookieMap = {
-    SportyBet: 'sportybet',
-    'Football.com': 'footballcom',
+  const bookieIds = {
+    sportybet: process.env.BETLOY_SPORTYBET_ID,
+    footballcom: process.env.BETLOY_FOOTBALLCOM_ID,
   };
 
   async function decodeBetloy(bookingCode, bookmakerLabel) {
     const cleanCode = String(bookingCode || '').trim().toUpperCase();
-    const bookie = bookieMap[bookmakerLabel] || String(bookmakerLabel || 'sportybet').toLowerCase();
+    const key = String(bookmakerLabel || 'SportyBet')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+
+    const rawId = bookieIds[key] || bookieIds.sportybet;
+    if (!rawId) {
+      return {
+        ok: false,
+        status: 500,
+        error: `Missing bookie_id environment variable for ${bookmakerLabel || 'SportyBet'}.`,
+      };
+    }
+
+    const trimmedId = String(rawId).trim();
+    const bookieId = /^\d+$/.test(trimmedId) ? Number(trimmedId) : trimmedId;
 
     let betloyRes;
     try {
@@ -56,7 +71,7 @@ export default async function handler(req, res) {
         },
         body: JSON.stringify({
           booking_code: cleanCode,
-          bookie,
+          bookie_id: bookieId,
         }),
       });
     } catch (e) {
@@ -68,13 +83,20 @@ export default async function handler(req, res) {
       };
     }
 
-    const betloyData = await betloyRes.json().catch(() => ({}));
+    const rawBody = await betloyRes.text().catch(() => '');
+    let betloyData = {};
+    try {
+      betloyData = rawBody ? JSON.parse(rawBody) : {};
+    } catch {
+      betloyData = { message: rawBody };
+    }
+
     if (!betloyRes.ok) {
       return {
         ok: false,
         status: betloyRes.status,
         error: errText(
-          betloyData?.error || betloyData?.message,
+          betloyData?.error || betloyData?.message || betloyData?.detail || rawBody,
           `Betloy decode failed (HTTP ${betloyRes.status}).`
         ),
       };
