@@ -1,7 +1,13 @@
 // api/analyze.js
+import { getFirebaseAdmin } from './_firebaseAdmin.js';
+
 const GEMINI_URL =
   'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
 const BETLOY_DECODE_URL = 'https://betloy.com/api/v1/tools/decode';
+
+const DAILY_FREE_LIMIT = 5;
+const CREDIT_PACK_PRICE_NGN = 1000;
+const CREDIT_PACK_AMOUNT = 10;
 
 function errText(val, fallback = 'Unknown error') {
   if (!val) return fallback;
@@ -36,6 +42,96 @@ function extractJsonObject(raw) {
   }
 }
 
+function getWatDayKey(date = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Lagos',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
+async function checkQuota(db, uid) {
+  const dayKey = getWatDayKey();
+  const snap = await db.collection('users').doc(uid).get();
+  const data = snap.exists ? snap.data() : {};
+  const dailyFreeUsed = data.dailyFreeDay === dayKey ? Number(data.dailyFreeUsed || 0) : 0;
+  const paidCredits = Number(data.paidCredits || 0);
+
+  return {
+    allowed: dailyFreeUsed < DAILY_FREE_LIMIT || paidCredits >= 1,
+    dailyFreeRemaining: Math.max(0, DAILY_FREE_LIMIT - dailyFreeUsed),
+    paidCredits,
+    pack: {
+      priceNgn: CREDIT_PACK_PRICE_NGN,
+      credits: CREDIT_PACK_AMOUNT,
+      label: '₦1,000 for 10 credits',
+    },
+  };
+}
+
+async function consumeQuota(db, uid) {
+  const dayKey = getWatDayKey();
+  const userRef = db.collection('users').doc(uid);
+
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(userRef);
+    const data = snap.exists ? snap.data() : {};
+
+    const dailyFreeUsed = data.dailyFreeDay === dayKey ? Number(data.dailyFreeUsed || 0) : 0;
+    const paidCredits = Number(data.paidCredits || 0);
+
+    if (dailyFreeUsed < DAILY_FREE_LIMIT) {
+      const nextUsed = dailyFreeUsed + 1;
+      tx.set(
+        userRef,
+        {
+          dailyFreeDay: dayKey,
+          dailyFreeUsed: nextUsed,
+          paidCredits,
+        },
+        { merge: true }
+      );
+      return {
+        allowed: true,
+        source: 'daily_free',
+        dailyFreeRemaining: DAILY_FREE_LIMIT - nextUsed,
+        paidCredits,
+      };
+    }
+
+    if (paidCredits >= 1) {
+      const nextCredits = paidCredits - 1;
+      tx.set(
+        userRef,
+        {
+          dailyFreeDay: dayKey,
+          dailyFreeUsed,
+          paidCredits: nextCredits,
+        },
+        { merge: true }
+      );
+      return {
+        allowed: true,
+        source: 'paid_credits',
+        dailyFreeRemaining: 0,
+        paidCredits: nextCredits,
+      };
+    }
+
+    return {
+      allowed: false,
+      dailyFreeRemaining: 0,
+      paidCredits: 0,
+      pack: {
+        priceNgn: CREDIT_PACK_PRICE_NGN,
+        credits: CREDIT_PACK_AMOUNT,
+        label: '₦1,000 for 10 credits',
+      },
+    };
+  });
+}
+
 async function callGemini(geminiKey, payload) {
   const res = await fetch(GEMINI_URL, {
     method: 'POST',
@@ -67,6 +163,34 @@ export default async function handler(req, res) {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Please sign in to use Zen AI.' });
+  }
+
+  let auth;
+  let db;
+  try {
+    ({ auth, db } = getFirebaseAdmin());
+  } catch (e) {
+    return res.status(500).json({ error: errText(e, 'Firebase Admin initialization failed.') });
+  }
+
+  let uid;
+  try {
+    const idToken = authHeader.slice(7).trim();
+    const decodedToken = await auth.verifyIdToken(idToken);
+    uid = decodedToken.uid;
+  } catch {
+    return res.status(401).json({ error: 'Session expired. Please sign in again.' });
+  }
+
+  const preQuota = await checkQuota(db, uid);
+  if (!preQuota.allowed) {
+    return res.status(402).json({
+      code: 'QUOTA_EXHAUSTED',
+      error: `You've used all ${DAILY_FREE_LIMIT} free analyses for today. Buy 10 credits for ₦1,000 or wait until tomorrow.`,
+      dailyFreeRemaining: preQuota.dailyFreeRemaining,
+      paidCredits: preQuota.paidCredits,
+      pack: preQuota.pack,
+    });
   }
 
   const { code, book, image } = req.body || {};
@@ -120,11 +244,7 @@ export default async function handler(req, res) {
       });
     } catch (e) {
       const detail = errText(e?.cause?.code || e?.cause?.message || e?.message, 'network error');
-      return {
-        ok: false,
-        status: 502,
-        error: `Betloy request failed (${detail}).`,
-      };
+      return { ok: false, status: 502, error: `Betloy request failed (${detail}).` };
     }
 
     const rawBody = await betloyRes.text().catch(() => '');
@@ -163,7 +283,6 @@ export default async function handler(req, res) {
       imagePart = { inlineData: { mimeType, data } };
     }
 
-    // Screenshot flow: only decode via Betloy if it's a share card with a code and no visible legs.
     if (!resolvedCode && imagePart) {
       const { res: ocrRes, json: ocrJson } = await callGemini(geminiKey, {
         contents: [
@@ -190,8 +309,8 @@ export default async function handler(req, res) {
 
       const ocrRaw = ocrJson.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
       const ocr = extractJsonObject(ocrRaw);
-
       const extractedCode = String(ocr?.bookingCode || '').trim().toUpperCase();
+
       if (!ocr?.hasLegs && extractedCode) {
         resolvedCode = extractedCode;
         usedOcrCode = true;
@@ -199,7 +318,6 @@ export default async function handler(req, res) {
       }
     }
 
-    // Manual code always decodes; OCR code only decodes if one was actually found.
     if (resolvedCode) {
       const decoded = await decodeBetloy(resolvedCode, resolvedBook);
       if (!decoded.ok) {
@@ -212,7 +330,7 @@ export default async function handler(req, res) {
       slipText = JSON.stringify(decoded.data);
     }
 
-    const systemPrompt = `You are Zen AI, a football betting slip analyst.
+    const systemPrompt = `You are Zen AI, a sharp football betting slip analyst.
 Keep every field concise so the response never truncates.
 Analyze the provided betting slip or screenshot and return ONLY valid JSON matching this structure:
 {
@@ -230,6 +348,7 @@ Analyze the provided betting slip or screenshot and return ONLY valid JSON match
       "reason": "1 short sentence"
     }
   ],
+  "recommendation": "Closing verdict starting with 'So I would recommend...' — name the safest/strongest leg(s) to keep, the riskiest leg to drop or hedge, and stake discipline.",
   "sources": [],
   "searchHtml": ""
 }`;
@@ -263,13 +382,33 @@ Analyze the provided betting slip or screenshot and return ONLY valid JSON match
 
     const rawText = geminiJson.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
     const parsed = extractJsonObject(rawText);
+    const recommendation =
+      parsed.recommendation ||
+      'So I would recommend keeping only the lowest-risk legs, trimming high-variance picks, and staking strictly what you can afford to lose.';
+
+    const quota = await consumeQuota(db, uid);
+    if (!quota.allowed) {
+      return res.status(402).json({
+        code: 'QUOTA_EXHAUSTED',
+        error: `You've used all ${DAILY_FREE_LIMIT} free analyses for today. Buy 10 credits for ₦1,000 or wait until tomorrow.`,
+        dailyFreeRemaining: quota.dailyFreeRemaining,
+        paidCredits: quota.paidCredits,
+        pack: quota.pack,
+      });
+    }
 
     return res.status(200).json({
       overallRisk: parsed.overallRisk || 'medium',
       summary: parsed.summary || 'Analysis completed.',
       legs: Array.isArray(parsed.legs) ? parsed.legs : [],
+      recommendation,
       sources: Array.isArray(parsed.sources) ? parsed.sources : [],
       searchHtml: parsed.searchHtml || '',
+      quota: {
+        source: quota.source,
+        dailyFreeRemaining: quota.dailyFreeRemaining,
+        paidCredits: quota.paidCredits,
+      },
     });
   } catch (err) {
     return res.status(500).json({
