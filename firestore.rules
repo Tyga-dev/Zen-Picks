@@ -1,0 +1,29 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAdmin() {
+      return request.auth != null && request.auth.token.email_verified == true
+        && request.auth.token.email == 'admin@zenpicks.example';
+    }
+    match /users/{uid} {
+      allow create: if request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name','phone','referredBy','myCode','createdAt']);
+      allow read: if request.auth.uid == uid || isAdmin();
+    }
+    // Balances and payment records are written only by the server.
+    match /wallets/{uid} { allow read: if request.auth.uid == uid || isAdmin(); }
+    match /usage/{uid} { allow read: if request.auth.uid == uid; }
+    match /payments/{id} { allow read: if isAdmin(); }
+    match /slips/{id}   { allow read: if true; allow write: if isAdmin(); }
+    match /results/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /rollover/{id}      { allow read: if true; allow write: if isAdmin(); }
+    match /rolloverCodes/{id} { allow read, write: if isAdmin(); }
+    match /codes/{id} {
+      allow write: if isAdmin();
+      allow get: if isAdmin()
+        || get(/databases/$(database)/documents/slips/$(id)).data.price == 0
+        || (request.auth != null && exists(/databases/$(database)/documents/unlocks/$(request.auth.uid + '_' + id)));
+    }
+    match /unlocks/{id} { allow write: if isAdmin(); }
+  }
+}
